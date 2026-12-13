@@ -140,8 +140,9 @@ def test_real_ha_store_write_failure_reaches_transaction(tmp_path):
         before = h.manager.snapshot()
         h.manager._store = FamilyBellStore(h.hass, 2, "family_bell_test", atomic_writes=True)
         with (
-            patch.object(
-                FamilyBellStore, "_write_prepared_data", side_effect=WriteError("disk failure")
+            patch(
+                "homeassistant.helpers.storage.write_utf8_file_atomic",
+                side_effect=WriteError("disk failure"),
             ),
             pytest.raises(OSError, match="persist"),
         ):
