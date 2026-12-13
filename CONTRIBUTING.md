@@ -29,6 +29,23 @@ Browser tests use a local example fixture and cover editor drafts, concurrent
 changes, time zones, routine toggles, backup preview and mobile controls. On Linux,
 install browser system dependencies with npx playwright install --with-deps chromium.
 
+### Schedule responsiveness
+
+Run `python -m tools.benchmark_schedule --check` on an idle machine. The benchmark
+uses a temporary Home Assistant store, fictional speakers and disabled timers.
+It exercises list, export, conversion preview, restore preview and restore commit
+through their WebSocket handlers, including response encoding. It excludes the
+network, client rendering and physical playback. Fixtures cover a household,
+5,000 nested steps with 2,500 messages, and 2,000 distinct weekly templates.
+
+Each row reports median total latency and median longest gap between 1 ms loop
+probes over three runs after a warm-up. The local regression target is 100 ms
+for the latter. Total validation time may be longer. On shared CI, deterministic
+tests check that HA template validation stays on the loop and yields after
+32 distinct templates, 65,536 characters or 5 ms, whichever comes first.
+An individual template finishes before yielding. Compare both revisions on
+the same Python and HA versions with the same fixture.
+
 ## Manual screen-reader check
 
 Playwright checks DOM roles, focus and live-region updates. It cannot establish what

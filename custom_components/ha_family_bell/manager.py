@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import json
 import logging
 import re
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta
 from random import SystemRandom, choice
+from time import perf_counter
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -31,27 +30,27 @@ from .const import (
     STORE_KEY,
     STORE_VERSION,
 )
+from .records import (
+    COLLECTIONS,
+    normalize_record,
+    prepare_conversion,
+    prepare_import,
+    prepare_restore,
+    template_texts,
+)
 from .schedule import (
     BellValidationError,
     advance_shuffle,
-    build_conversion_preview,
-    next_occurrence,
-    next_weekday_occurrence,
-    normalize_bell,
-    normalize_message_set,
-    normalize_routine,
     should_cache_tts,
-    sort_key,
 )
+from .snapshot import ScheduleView, routine_target, timezone_key
 
 _LOGGER = logging.getLogger(__name__)
 _RANDOM = SystemRandom()
-_MAX_RECORDS = 2000
-
-
-def _timezone_key(timezone) -> str:
-    """Return the configured name for any Home Assistant default tzinfo."""
-    return getattr(timezone, "key", str(timezone))
+# Give HA other turns between batches, even on a fast CPU or with long texts.
+_TEMPLATE_BUDGET_SECONDS = 0.005
+_TEMPLATE_BATCH = 32
+_TEMPLATE_CHARS = 64 * 1024
 
 
 class FamilyBellStore(Store[dict[str, Any]]):
@@ -86,7 +85,9 @@ class FamilyBellManager:
     def __init__(self, hass: HomeAssistant) -> None:
         self.hass = hass
         self.timezone = dt_util.get_default_time_zone()
-        self._store = FamilyBellStore(hass, STORE_VERSION, STORE_KEY, atomic_writes=True)
+        self._store = FamilyBellStore(
+            hass, STORE_VERSION, STORE_KEY, atomic_writes=True, serialize_in_event_loop=False
+        )
         self._data: dict[str, Any] = {}
         self._mutation_lock = asyncio.Lock()
         self._timers: dict[str, dict[str, Any]] = {}
@@ -136,7 +137,7 @@ class FamilyBellManager:
         if loaded is None and initial_settings is not None:
             data["settings"] = {**data["settings"], **initial_settings}
         data["settings"] = self._normalize_settings(data["settings"], check_service=False)
-        for collection in ("bells", "routines", "message_sets"):
+        for collection in COLLECTIONS:
             data[collection] = [self._normalize(collection, item) for item in data[collection]]
         # A persisted claim means an interrupted one-time attempt may have sent
         # audio. Do not replay it after a restart with an uncertain outcome.
@@ -144,7 +145,7 @@ class FamilyBellManager:
             if bell["id"] in data["pending_runs"] and bell["type"] == "one_time":
                 bell["status"] = "missed"
         data["pending_runs"] = []
-        self._validate_data(data)
+        await self._async_validate_data(data)
         cancelled = loaded != data and await self._persist(data)
         self._data = data
         if cancelled:
@@ -167,7 +168,7 @@ class FamilyBellManager:
             self._notify()
 
     async def async_timezone_changed(self, _event=None) -> None:
-        if self._stopping or _timezone_key(self.timezone) == self.hass.config.time_zone:
+        if self._stopping or timezone_key(self.timezone) == self.hass.config.time_zone:
             return
         previous_timezone = self.timezone
         self.timezone = dt_util.get_default_time_zone()
@@ -216,8 +217,14 @@ class FamilyBellManager:
                 raise BellValidationError(
                     "The integration is unloading. Try again after it reloads."
                 )
-            candidate = deepcopy(self._data)
+            # A committed generation is never edited in place. Keep its copy off
+            # the loop, and never expose the candidate before the atomic save.
+            candidate = await self.hass.async_add_executor_job(deepcopy, self._data)
             yield candidate
+            if self._stopping:
+                raise BellValidationError(
+                    "The integration is unloading. Try again after it reloads."
+                )
             self._expire_events(candidate)
             if bump:
                 candidate["revision"] = self._data.get("revision", 0) + 1
@@ -245,22 +252,7 @@ class FamilyBellManager:
                 bell["status"] = "missed"
 
     def _normalize(self, collection: str, raw: dict, *, fresh: bool = False) -> dict:
-        if not isinstance(raw, dict):
-            raise BellValidationError("Records must be objects")
-        raw = deepcopy(raw)
-        if fresh:
-            raw["id"] = None
-        normalizers = {
-            "bells": lambda item: normalize_bell(item, self.timezone),
-            "routines": normalize_routine,
-            "message_sets": normalize_message_set,
-        }
-        result = normalizers[collection](raw)
-        revision = 1 if fresh else raw.get("revision", 1)
-        if type(revision) is not int or revision < 1:
-            raise BellValidationError("Invalid record revision")
-        result["revision"] = revision
-        return result
+        return normalize_record(collection, raw, self.timezone, fresh=fresh)
 
     @staticmethod
     def _find(data: dict, collection: str, record_id: str) -> dict:
@@ -282,34 +274,26 @@ class FamilyBellManager:
         except TemplateError as err:
             raise BellValidationError(f"Invalid message template: {err}") from err
 
-    def _validate_data(self, data: dict) -> None:
-        for collection in ("bells", "routines", "message_sets"):
-            items = data[collection]
-            if len(items) > _MAX_RECORDS:
-                raise BellValidationError(f"Too many {collection}; limit is {_MAX_RECORDS}")
-            ids = [item["id"] for item in items]
-            if len(ids) != len(set(ids)):
-                raise BellValidationError(f"Duplicate IDs in {collection}")
-        valid_sets = {item["id"] for item in data["message_sets"]}
-        for message_set in data["message_sets"]:
-            for item in message_set["messages"]:
-                self._validate_template(item["text"])
-        targets = [
-            *data["bells"],
-            *(step for routine in data["routines"] for step in routine["steps"]),
-        ]
-        for target in targets:
-            source = target["message_source"]
-            self._validate_template(source["template"])
-            if source["kind"] == "message_set":
-                if source["set_id"] not in valid_sets:
-                    raise BellValidationError("A referenced message set does not exist")
-                if not re.search(
-                    r"(?:{{|{%)[\s\S]*?\brandom_message\b[\s\S]*?(?:}}|%})", source["template"]
-                ):
-                    raise BellValidationError(
-                        "Use the Random message placeholder in the linked template"
-                    )
+    async def _async_validate_templates(self, texts: list[str]) -> None:
+        """Compile with HA's environment on its own thread, in bounded batches."""
+        deadline = perf_counter() + _TEMPLATE_BUDGET_SECONDS
+        count = chars = 0
+        for text in texts:
+            if count and (
+                count >= _TEMPLATE_BATCH
+                or chars + len(text) > _TEMPLATE_CHARS
+                or perf_counter() >= deadline
+            ):
+                await asyncio.sleep(0)
+                deadline = perf_counter() + _TEMPLATE_BUDGET_SECONDS
+                count = chars = 0
+            self._validate_template(text)
+            count += 1
+            chars += len(text)
+
+    async def _async_validate_data(self, data: dict) -> None:
+        texts = await self.hass.async_add_executor_job(template_texts, data)
+        await self._async_validate_templates(texts)
 
     def _normalize_settings(self, changes: dict, *, check_service: bool = True) -> dict:
         if not isinstance(changes, dict) or set(changes) - set(DEFAULT_SETTINGS):
@@ -353,65 +337,22 @@ class FamilyBellManager:
         settings["intro_urls"] = [url.strip() for url in urls if url.strip()]
         return settings
 
-    def snapshot(self) -> dict[str, Any]:
-        return {
-            "schema_version": STORE_VERSION,
-            "revision": self._data.get("revision", 0),
-            "global_enabled": self.global_enabled,
-            "settings": self.settings,
-            "bells": sorted(deepcopy(self._data["bells"]), key=sort_key),
-            "routines": deepcopy(self._data["routines"]),
-            "message_sets": deepcopy(self._data["message_sets"]),
-            "routine_occurrences": self._routine_occurrences(),
-            "history": deepcopy(self._data["history"][-50:]),
-            "activity": deepcopy(list(self._activity.values())),
-            "next_bell": self.next_bell(),
-            "timezone": _timezone_key(self.timezone),
-        }
-
-    def export_data(self) -> dict:
-        return {
-            "version": 2,
-            "timezone": _timezone_key(self.timezone),
-            "settings": self.settings,
-            **{key: deepcopy(self._data[key]) for key in ("bells", "routines", "message_sets")},
-        }
-
-    def _routine_occurrences(self) -> list[dict]:
-        return sorted(
-            [
-                {
-                    "routine_id": routine["id"],
-                    "routine_name": routine["name"],
-                    "step_id": step["id"],
-                    "step_name": step["name"],
-                    "enabled": routine["enabled"] and step["enabled"],
-                    "weekday": day,
-                    "time": step["time"],
-                    "message_source": deepcopy(step["message_source"]),
-                    "speakers": list(step["speakers"]),
-                }
-                for routine in self._data["routines"]
-                for step in routine["steps"]
-                for day in step["weekdays"]
-            ],
-            key=lambda row: (row["weekday"], row["time"], row["routine_name"]),
+    def read_view(self) -> ScheduleView:
+        """Pin published records and capture everything that can change independently."""
+        return ScheduleView(
+            data=self._data,
+            timezone=self.timezone,
+            now=dt_util.utcnow(),
+            in_flight=frozenset(self._in_flight),
+            stopping=self._stopping,
+            activity=tuple(self._activity.values()),
         )
 
-    def _targets(self) -> dict[str, dict]:
-        targets = {f"bell:{bell['id']}": deepcopy(bell) for bell in self._data["bells"]}
-        for routine in self._data["routines"]:
-            for step in routine["steps"]:
-                targets[f"routine:{routine['id']}:{step['id']}"] = {
-                    **deepcopy(step),
-                    "id": f"{routine['id']}:{step['id']}",
-                    "type": "routine",
-                    "routine_id": routine["id"],
-                    "routine_name": routine["name"],
-                    "step_id": step["id"],
-                    "routine_enabled": routine["enabled"],
-                }
-        return targets
+    def snapshot(self) -> dict[str, Any]:
+        return deepcopy(self.read_view().snapshot())
+
+    def export_data(self) -> dict:
+        return deepcopy(self.read_view().export_data())
 
     def _target(self, key: str) -> dict | None:
         """Return one detached target without building the complete target map."""
@@ -431,44 +372,10 @@ class FamilyBellManager:
         step = next((item for item in routine["steps"] if item["id"] == step_id), None)
         if step is None:
             return None
-        return {
-            **deepcopy(step),
-            "id": f"{routine['id']}:{step['id']}",
-            "type": "routine",
-            "routine_id": routine["id"],
-            "routine_name": routine["name"],
-            "step_id": step["id"],
-            "routine_enabled": routine["enabled"],
-        }
-
-    def _occurrence(self, target: dict, now: datetime) -> datetime | None:
-        if not target["enabled"] or not target.get("routine_enabled", True):
-            return None
-        if target["type"] == "one_time" and target["id"] in self._data["pending_runs"]:
-            return None
-        if target["type"] == "routine":
-            return next_weekday_occurrence(target["weekdays"], target["time"], now, self.timezone)
-        occurrence = next_occurrence(target, now, self.timezone)
-        if target["type"] == "one_time" and target["status"] == "pending" and occurrence is None:
-            age = (now - datetime.fromisoformat(target["datetime"])).total_seconds()
-            if 0 <= age <= self._data["settings"]["one_time_grace_seconds"]:
-                return now + timedelta(seconds=1)
-        return occurrence
+        return deepcopy(routine_target(routine, step))
 
     def next_bell(self) -> dict | None:
-        if not self.global_enabled or self._stopping:
-            return None
-        now = dt_util.utcnow()
-        candidates = [
-            (self._occurrence(target, now), target)
-            for key, target in self._targets().items()
-            if key not in self._in_flight
-        ]
-        candidates = [(at, target) for at, target in candidates if at is not None]
-        if not candidates:
-            return None
-        at, target = min(candidates, key=lambda pair: pair[0])
-        return {"bell": target, "occurrence": at.isoformat()}
+        return deepcopy(self.read_view().next_bell())
 
     async def async_set_global_enabled(self, enabled: bool) -> None:
         if not isinstance(enabled, bool):
@@ -486,7 +393,7 @@ class FamilyBellManager:
         item = self._normalize(collection, raw, fresh=True)
         async with self._change() as data:
             data[collection].append(item)
-            self._validate_data(data)
+            await self._async_validate_data(data)
         return deepcopy(item)
 
     async def async_create(self, raw: dict) -> dict:
@@ -534,7 +441,7 @@ class FamilyBellManager:
                     )
                 data["pending_runs"].remove(record_id)
             data[collection][data[collection].index(current)] = item
-            self._validate_data(data)
+            await self._async_validate_data(data)
             if collection == "message_sets":
                 self._prune_random_state(data, item)
         return deepcopy(item)
@@ -580,7 +487,7 @@ class FamilyBellManager:
                         f"({' and '.join(parts)})."
                     )
             data[collection].remove(current)
-            self._validate_data(data)
+            await self._async_validate_data(data)
             if collection == "message_sets":
                 data["random_state"].pop(record_id, None)
 
@@ -607,7 +514,7 @@ class FamilyBellManager:
             data["pending_runs"] = [
                 bell_id for bell_id in data["pending_runs"] if bell_id not in deleted_ids
             ]
-            self._validate_data(data)
+            await self._async_validate_data(data)
         return {"deleted": len(deleted_ids)}
 
     async def async_delete_routine(self, routine_id, expected_revision=None):
@@ -626,127 +533,91 @@ class FamilyBellManager:
                 for day in sorted(set(weekdays))
             ]
             data["bells"].extend(created)
-            self._validate_data(data)
+            await self._async_validate_data(data)
         return deepcopy(created)
 
     async def async_import(self, raw_bells):
         async with self._change() as data:
-            created = [
-                self._normalize("bells", {**raw, "enabled": False}, fresh=True) for raw in raw_bells
-            ]
-            data["bells"].extend(created)
-            self._validate_data(data)
-        return deepcopy(created)
-
-    def _restore_candidate(self, payload, mode, include_settings):
-        if not isinstance(payload, dict) or payload.get("version") not in (1, 2):
-            raise BellValidationError("Unsupported backup version")
-        if mode not in ("merge", "replace"):
-            raise BellValidationError("Choose merge or replace")
-        timezone = payload.get("timezone", _timezone_key(self.timezone))
-        if not isinstance(timezone, str):
-            raise BellValidationError("Invalid backup time zone")
-        if timezone != _timezone_key(self.timezone):
-            raise BellValidationError(
-                "Backup time zone differs from Home Assistant. Convert its times before importing."
+            created = await self.hass.async_add_executor_job(
+                prepare_import, raw_bells, self.timezone, len(data["bells"])
             )
-        data = deepcopy(self._data)
-        if mode == "replace":
-            for collection in ("bells", "routines", "message_sets"):
-                data[collection] = []
-            data["random_state"] = {}
-            data["pending_runs"] = []
-            data["global_enabled"] = False
-        records = {}
-        for collection in ("bells", "routines", "message_sets"):
-            raw = payload.get(collection, [])
-            if not isinstance(raw, list) or len(raw) > _MAX_RECORDS:
-                raise BellValidationError("Invalid or oversized backup")
-            records[collection] = [self._normalize(collection, item) for item in raw]
-        self._validate_data({**self.empty_data(), **records})
-        mapping = {item["id"]: str(uuid4()) for item in records["message_sets"]}
-        for item in records["message_sets"]:
-            item["id"] = mapping[item["id"]]
-            item["revision"] = 1
-            for message in item["messages"]:
-                message["id"] = str(uuid4())
-        for collection in ("bells", "routines"):
-            for item in records[collection]:
-                item.update(id=str(uuid4()), enabled=False, revision=1)
-                targets = item["steps"] if collection == "routines" else [item]
-                for target in targets:
-                    if collection == "routines":
-                        target.update(id=str(uuid4()), enabled=False)
-                    source = target["message_source"]
-                    if source["kind"] == "message_set":
-                        source["set_id"] = mapping[source["set_id"]]
-        for collection, items in records.items():
-            data[collection].extend(items)
-        if include_settings:
-            if "settings" not in payload:
-                raise BellValidationError("This backup does not contain announcement settings")
-            data["settings"] = self._normalize_settings(payload["settings"], check_service=False)
-        self._validate_data(data)
-        return data, {collection: len(items) for collection, items in records.items()}
+            data["bells"].extend(created)
+            await self._async_validate_data(data)
+        return await self.hass.async_add_executor_job(deepcopy, created)
 
-    def _restore_fingerprint(self, payload, mode, include_settings):
-        value = json.dumps(
-            [payload, mode, include_settings, self._data.get("revision", 0)], sort_keys=True
+    def _check_restore_source(self, revision, timezone):
+        if self._data.get("revision", 0) != revision or self.timezone != timezone:
+            raise BellValidationError("The schedule changed. Preview the restore again.")
+
+    async def _async_prepare_restore(self, payload, mode, include_settings, fingerprint=None):
+        revision = self._data.get("revision", 0)
+        timezone = self.timezone
+        counts = {key: len(self._data[key]) for key in COLLECTIONS}
+        plan = await self.hass.async_add_executor_job(
+            prepare_restore,
+            payload,
+            mode,
+            include_settings,
+            timezone,
+            revision,
+            counts,
+            fingerprint,
         )
-        return hashlib.sha256(value.encode()).hexdigest()
+        settings = None
+        if include_settings:
+            settings = self._normalize_settings(payload["settings"], check_service=False)
+        await self._async_validate_templates(plan.templates)
+        self._check_restore_source(revision, timezone)
+        return plan, settings, revision, timezone
 
-    def restore_preview(self, payload, mode="merge", include_settings=False):
-        _candidate, counts = self._restore_candidate(payload, mode, include_settings)
+    async def async_restore_preview(self, payload, mode="merge", include_settings=False):
+        plan, _, _, _ = await self._async_prepare_restore(payload, mode, include_settings)
         return {
-            "counts": counts,
+            "counts": plan.counts,
             "mode": mode,
             "settings": include_settings,
-            "fingerprint": self._restore_fingerprint(payload, mode, include_settings),
+            "fingerprint": plan.fingerprint,
             "all_imported_disabled": True,
             "schedule_paused": mode == "replace",
         }
 
     async def async_restore(self, payload, mode, include_settings, fingerprint):
+        if not isinstance(fingerprint, str):
+            raise BellValidationError("The schedule changed. Preview the restore again.")
+        # Do not hold the write lock while validating a potentially large upload.
+        plan, settings, revision, timezone = await self._async_prepare_restore(
+            payload, mode, include_settings, fingerprint
+        )
         async with self._change() as data:
-            if fingerprint != self._restore_fingerprint(payload, mode, include_settings):
-                raise BellValidationError("The schedule changed. Preview the restore again.")
-            candidate, counts = self._restore_candidate(payload, mode, include_settings)
-            data.clear()
-            data.update(candidate)
-        return counts
-
-    def conversion_preview(self, bell_ids, name="Morning Routine"):
-        return {
-            **build_conversion_preview(self._data["bells"], bell_ids, name),
-            "revision": self._data.get("revision", 0),
-        }
+            # Start from the latest history, claims and shuffle state. Playback can
+            # change them without changing the schedule revision during validation.
+            self._check_restore_source(revision, timezone)
+            if mode == "replace":
+                data.update(plan.records)
+                data.update(global_enabled=False, random_state={}, pending_runs=[])
+            else:
+                for key, items in plan.records.items():
+                    data[key].extend(items)
+            if settings is not None:
+                data["settings"] = settings
+        return plan.counts
 
     async def async_commit_conversion(
         self, bell_ids, name="Morning Routine", expected_revision=None
     ):
         async with self._change() as data:
             self._check_revision(data, expected_revision)
-            preview = build_conversion_preview(data["bells"], bell_ids, name)
-            created_sets = [
-                self._normalize("message_sets", item, fresh=True)
-                for item in preview["message_sets"]
-            ]
-            mapping = {
-                raw["key"]: item["id"]
-                for raw, item in zip(preview["message_sets"], created_sets, strict=True)
-            }
-            steps = deepcopy(preview["routine"]["steps"])
-            for step in steps:
-                if key := step["message_source"].pop("set_key", None):
-                    step["message_source"]["set_id"] = mapping[key]
-            routine = self._normalize(
-                "routines", {**preview["routine"], "steps": steps}, fresh=True
+            routine, created_sets = await self.hass.async_add_executor_job(
+                prepare_conversion, data["bells"], bell_ids, name, self.timezone
             )
-            data["bells"] = [item for item in data["bells"] if item["id"] not in bell_ids]
+            selected = set(bell_ids)
+            data["bells"] = [item for item in data["bells"] if item["id"] not in selected]
             data["message_sets"].extend(created_sets)
             data["routines"].append(routine)
-            self._validate_data(data)
-        return {"routine": routine, "message_sets": created_sets}
+            await self._async_validate_data(data)
+        return await self.hass.async_add_executor_job(
+            deepcopy, {"routine": routine, "message_sets": created_sets}
+        )
 
     def _cancel_timers(self):
         for timer in self._timers.values():
@@ -757,16 +628,16 @@ class FamilyBellManager:
         if not self._started or self._stopping or not self.global_enabled:
             self._cancel_timers()
             return
-        targets = self._targets()
+        view = self.read_view()
+        targets = dict(view.targets())
         for key in list(self._timers):
             if targets.get(key) != self._timers[key]["target"]:
                 self._timers.pop(key)["cancel"]()
-        now = dt_util.utcnow()
         for key, target in targets.items():
             # Preserve unchanged pending callbacks, including simultaneous due bells.
             if key in self._timers or key in self._in_flight:
                 continue
-            occurrence = self._occurrence(target, now)
+            occurrence = view.occurrence(target)
             if occurrence is None:
                 continue
             token = str(uuid4())
@@ -827,7 +698,7 @@ class FamilyBellManager:
         if korean:
             title = "Family Bell 시간대 변경"
             message = (
-                f"시간대가 {_timezone_key(previous_timezone)}에서 {_timezone_key(self.timezone)}(으)로 변경되었습니다. "
+                f"시간대가 {timezone_key(previous_timezone)}에서 {timezone_key(self.timezone)}(으)로 변경되었습니다. "
                 f"예정된 일회성 알림 {len(affected)}개의 실제 시각은 유지되며 표시 시각만 바뀝니다.\n\n"
                 f"{changes}"
                 + (f"\n- 외 {remaining}개" if remaining else "")
@@ -836,7 +707,7 @@ class FamilyBellManager:
         else:
             title = "Family Bell timezone changed"
             message = (
-                f"The timezone changed from {_timezone_key(previous_timezone)} to {_timezone_key(self.timezone)}. "
+                f"The timezone changed from {timezone_key(previous_timezone)} to {timezone_key(self.timezone)}. "
                 f"{len(affected)} pending one-time event(s) keep the same instant, but their displayed "
                 f"local time changed.\n\n{changes}"
                 + (f"\n- and {remaining} more" if remaining else "")
@@ -878,7 +749,7 @@ class FamilyBellManager:
 
     async def async_test(self, bell_id):
         key = f"routine:{bell_id}" if ":" in bell_id else f"bell:{bell_id}"
-        target = self._targets().get(key)
+        target = self._target(key)
         if target is None:
             raise BellValidationError("Bell not found")
         return await self._run_target(key, target, test=True)
@@ -1085,7 +956,7 @@ class FamilyBellManager:
                                 == datetime.fromisoformat(target["datetime"])
                             ):
                                 current["status"] = "completed" if result["speakers"] else "missed"
-                        data["history"] = [*data["history"][-99:], result]
+                        data["history"] = [*data["history"][-99:], deepcopy(result)]
                     self.hass.bus.async_fire(EVENT_FIRED, deepcopy(result))
                 except (OSError, HomeAssistantError, BellValidationError):
                     _LOGGER.exception("Unable to persist Family Bell outcome")

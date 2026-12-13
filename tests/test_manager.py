@@ -13,6 +13,7 @@ from homeassistant.util import dt as dt_util
 
 from custom_components.ha_family_bell.manager import FamilyBellManager, FamilyBellStore
 from custom_components.ha_family_bell.schedule import BellValidationError
+from custom_components.ha_family_bell.snapshot import ScheduleView
 
 
 class MemoryStore:
@@ -770,13 +771,45 @@ def test_replace_restore_during_playback_cancels_without_leaving_claim(tmp_path)
         job = asyncio.create_task(h.fire(bell))
         await entered.wait()
         payload = {"version": 2, "timezone": "UTC", "bells": [], "routines": [], "message_sets": []}
-        preview = h.manager.restore_preview(payload, "replace")
+        preview = await h.manager.async_restore_preview(payload, "replace")
         await h.manager.async_restore(payload, "replace", False, preview["fingerprint"])
         result = await asyncio.gather(job, return_exceptions=True)
         assert isinstance(result[0], asyncio.CancelledError)
         assert h.manager.snapshot()["bells"] == []
         assert h.store.saved["pending_runs"] == []
         assert not h.manager._timers
+
+    run_case(tmp_path, scenario)
+
+
+def test_merge_keeps_playback_completed_while_validating(tmp_path):
+    async def scenario(h):
+        message_set = await h.manager.async_create_message_set(
+            {"name": "Examples", "messages": ["Hello", "Hi"]}
+        )
+        bell = await h.bell(
+            message_source={
+                "kind": "message_set",
+                "set_id": message_set["id"],
+                "template": "{{ random_message }}",
+            }
+        )
+        await h.manager.async_set_global_enabled(True)
+        payload = h.manager.export_data()
+        preview = await h.manager.async_restore_preview(payload)
+        validate = h.manager._async_validate_templates
+
+        async def finish_playback(texts):
+            assert not h.manager._mutation_lock.locked()
+            await h.fire(bell)
+            await validate(texts)
+
+        with patch.object(h.manager, "_async_validate_templates", finish_playback):
+            await h.manager.async_restore(payload, "merge", False, preview["fingerprint"])
+        assert len(h.store.saved["bells"]) == 2
+        assert [row["status"] for row in h.store.saved["history"]] == ["sent"]
+        assert len(h.store.saved["random_state"][message_set["id"]]["remaining"]) == 1
+        assert h.store.saved["bells"][0] == payload["bells"][0]
 
     run_case(tmp_path, scenario)
 
@@ -822,7 +855,7 @@ def test_malformed_restore_message_set_reference_is_rejected_without_mutation(tm
             "template": "{{ random_message }}",
         }
         with pytest.raises(BellValidationError, match="referenced message set does not exist"):
-            h.manager.restore_preview(malformed, "replace")
+            await h.manager.async_restore_preview(malformed, "replace")
         assert h.manager.snapshot() == before
 
     run_case(tmp_path, scenario)
@@ -834,10 +867,10 @@ def test_allowed_uses_single_detached_target_lookup(tmp_path):
         await h.manager.async_set_global_enabled(True)
         key = "bell:" + bell["id"]
         target = h.manager._target(key)
-        assert target == h.manager._targets()[key]
+        assert target == dict(h.manager.read_view().targets())[key]
         target["enabled"] = False
         assert h.manager._data["bells"][0]["enabled"] is True
-        with patch.object(h.manager, "_targets", side_effect=AssertionError("full map used")):
+        with patch.object(ScheduleView, "targets", side_effect=AssertionError("full map used")):
             assert h.manager._allowed(key, h.manager._target(key), False)
 
     run_case(tmp_path, scenario)
@@ -960,7 +993,7 @@ def test_full_restore_remaps_ids_and_links_and_disables_imports(tmp_path, mode):
         await h.routine()
         await h.manager.async_set_global_enabled(True)
         backup = h.manager.export_data()
-        preview = h.manager.restore_preview(backup, mode, True)
+        preview = await h.manager.async_restore_preview(backup, mode, True)
         assert preview["counts"] == {"bells": 1, "routines": 1, "message_sets": 1}
         await h.manager.async_restore(backup, mode, True, preview["fingerprint"])
         snapshot = h.manager.snapshot()
@@ -981,13 +1014,13 @@ def test_restore_requires_fresh_preview_and_is_atomic(tmp_path):
     async def scenario(h):
         await h.bell()
         backup = h.manager.export_data()
-        preview = h.manager.restore_preview(backup, "replace")
+        preview = await h.manager.async_restore_preview(backup, "replace")
         await h.bell()
         with pytest.raises(BellValidationError, match="Preview"):
             await h.manager.async_restore(backup, "replace", False, preview["fingerprint"])
         with pytest.raises(BellValidationError, match="time zone differs"):
-            h.manager.restore_preview({**backup, "timezone": "Asia/Seoul"})
-        preview = h.manager.restore_preview(backup, "replace")
+            await h.manager.async_restore_preview({**backup, "timezone": "Asia/Seoul"})
+        preview = await h.manager.async_restore_preview(backup, "replace")
         before = h.manager.snapshot()
         h.store.fail = True
         with pytest.raises(OSError):
