@@ -26,18 +26,27 @@ class FamilyBellNextSensor(FamilyBellEntity, SensorEntity):
     _attr_icon = "mdi:calendar-clock"
     _attr_unique_id = "ha_family_bell_next"
     _attr_device_class = SensorDeviceClass.TIMESTAMP
+    _next_item: dict | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        self._next_item = self.manager.next_bell()
+
+    async def _handle_update(self, event) -> None:
+        # The time and all attributes must describe the same occurrence, even
+        # when the clock crosses its scheduled minute during a state write.
+        self._next_item = self.manager.next_bell()
+        await super()._handle_update(event)
 
     @property
     def native_value(self) -> datetime | None:
-        next_item = self.manager.next_bell()
-        return datetime.fromisoformat(next_item["occurrence"]) if next_item else None
+        return datetime.fromisoformat(self._next_item["occurrence"]) if self._next_item else None
 
     @property
     def extra_state_attributes(self) -> dict:
-        next_item = self.manager.next_bell()
-        if not next_item:
+        if not self._next_item:
             return {}
-        bell = next_item["bell"]
+        bell = self._next_item["bell"]
         source = bell["message_source"]
         return {
             "bell_id": bell["id"],

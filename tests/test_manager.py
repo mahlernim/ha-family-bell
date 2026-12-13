@@ -279,6 +279,125 @@ def test_simultaneous_timers_survive_unrelated_save(tmp_path):
     run_case(tmp_path, scenario)
 
 
+@pytest.mark.parametrize("routine", [False, True])
+def test_direct_recurring_playback_only_writes_the_outcome(tmp_path, routine):
+    async def scenario(h):
+        if routine:
+            record = await h.routine()
+            key = f"routine:{record['id']}:first"
+        else:
+            record = await h.bell()
+            key = f"bell:{record['id']}"
+        await h.manager.async_set_global_enabled(True)
+        before = h.store.save_count
+
+        async def hook(_call):
+            assert h.store.save_count == before
+            h.store.fail = False
+
+        h.audio_hook = hook
+        h.store.fail = True
+        await h.manager._async_timer_fired(key, h.manager._timers[key]["token"])
+        assert len(h.calls) == 1
+        assert h.store.save_count == before + 1
+        assert h.store.saved["history"][-1]["status"] == "sent"
+        assert key in h.manager._timers
+
+    run_case(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("one_time", [False, True])
+def test_preplay_write_still_required_for_claims_and_shuffle_bags(tmp_path, one_time):
+    async def scenario(h):
+        if one_time:
+            bell = await h.bell(type="one_time", datetime=dt_util.utcnow().isoformat())
+        else:
+            choices = await h.manager.async_create_message_set(
+                {"name": "Choices", "messages": ["one", "two"]}
+            )
+            bell = await h.bell(
+                message_source={
+                    "kind": "message_set",
+                    "set_id": choices["id"],
+                    "template": "%randomset%",
+                }
+            )
+        await h.manager.async_set_global_enabled(True)
+        before = deepcopy(h.store.saved)
+        h.store.fail = True
+        await h.fire(bell)
+        assert h.calls == []
+        assert h.store.saved == before == h.manager._data
+
+    run_case(tmp_path, scenario)
+
+
+@pytest.mark.parametrize("blocked_domain", ["tts", "media_player"])
+def test_stalled_service_releases_shared_speaker_without_retry(tmp_path, blocked_domain):
+    async def scenario(h):
+        first = await h.bell(speakers=["media_player.hall", "media_player.study"])
+        second = await h.bell(speakers=["media_player.study"])
+        await h.manager.async_update_settings(
+            {"intro_urls": ["/local/chime.mp3"], "intro_delay": 0, "playback_timeout_seconds": 10}
+        )
+        await h.manager.async_set_global_enabled(True)
+        blocked = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def hook(call):
+            if call.domain == blocked_domain and call.data["entity_id"] == "media_player.hall":
+                blocked.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    cancelled.set()
+
+        h.audio_hook = hook
+        real_timeout = asyncio.timeout
+
+        def short_timeout(seconds):
+            return real_timeout(0.1 if seconds == 10 else seconds)
+
+        with patch(
+            "custom_components.ha_family_bell.manager.asyncio.timeout", side_effect=short_timeout
+        ):
+            async with real_timeout(3):
+                first_job = asyncio.create_task(h.fire(first))
+                await blocked.wait()
+                await asyncio.gather(first_job, h.fire(second))
+        assert cancelled.is_set()
+        history = {item["bell_id"]: item for item in h.store.saved["history"]}
+        assert history[first["id"]]["status"] == "partial"
+        assert history[first["id"]]["speaker_results"] == {
+            "media_player.hall": "failed",
+            "media_player.study": "sent",
+        }
+        assert history[second["id"]]["status"] == "sent"
+        hall = [domain for domain, _, data in h.calls if data["entity_id"] == "media_player.hall"]
+        assert hall == (
+            ["media_player"] if blocked_domain == "media_player" else ["media_player", "tts"]
+        )
+        assert not any(lock.locked() for lock in h.manager._speaker_locks.values())
+        assert not h.manager._jobs and not h.manager._in_flight
+
+    run_case(tmp_path, scenario)
+
+
+def test_lost_player_feedback_keeps_an_accepted_announcement_sent(tmp_path):
+    async def scenario(h):
+        event = await h.bell(type="one_time", datetime=dt_util.utcnow().isoformat())
+        await h.manager.async_set_global_enabled(True)
+        h.manager._wait_playback.side_effect = TimeoutError
+        await h.fire(event)
+        outcome = h.store.saved["history"][-1]
+        assert outcome["status"] == "sent"
+        assert outcome["speaker_results"] == {"media_player.study": "sent"}
+        assert h.store.saved["bells"][0]["status"] == "completed"
+        assert not h.manager._timers and len(h.calls) == 1
+
+    run_case(tmp_path, scenario)
+
+
 def test_atomic_step_toggles_and_revision_conflicts(tmp_path):
     async def scenario(h):
         routine = await h.routine()
@@ -410,7 +529,8 @@ def test_finished_one_time_events_are_deleted_in_one_revision_checked_write(tmp_
         revision = h.manager.snapshot()["revision"]
         saves = h.store.save_count
 
-        result = await h.manager.async_delete_finished_events(revision)
+        confirmed = [completed["id"], missed["id"]]
+        result = await h.manager.async_delete_finished_events(revision, confirmed)
 
         assert result == {"deleted": 2}
         assert h.store.save_count == saves + 1
@@ -419,9 +539,36 @@ def test_finished_one_time_events_are_deleted_in_one_revision_checked_write(tmp_
             upcoming["id"],
         }
         with pytest.raises(BellValidationError, match="changed elsewhere"):
-            await h.manager.async_delete_finished_events(revision)
+            await h.manager.async_delete_finished_events(revision, confirmed)
         assert completed["id"] not in h.store.saved["pending_runs"]
         assert missed["id"] not in h.store.saved["pending_runs"]
+
+    run_case(tmp_path, scenario)
+
+
+def test_finished_cleanup_keeps_an_event_completed_after_confirmation(tmp_path):
+    async def scenario(h):
+        old = await h.bell(
+            type="one_time",
+            datetime=(dt_util.utcnow() - timedelta(days=1)).isoformat(),
+            status="completed",
+        )
+        due = await h.bell(type="one_time", datetime=dt_util.utcnow().isoformat())
+        future = await h.bell(
+            type="one_time", datetime=(dt_util.utcnow() + timedelta(days=1)).isoformat()
+        )
+        weekly = await h.bell()
+        await h.manager.async_set_global_enabled(True)
+        revision = h.manager.snapshot()["revision"]
+        await h.fire(due)
+        assert h.manager.snapshot()["revision"] == revision
+        with pytest.raises(BellValidationError, match="No confirmed"):
+            await h.manager.async_delete_finished_events(revision, [future["id"], weekly["id"]])
+        result = await h.manager.async_delete_finished_events(revision, [old["id"]])
+        assert result == {"deleted": 1}
+        saved = {bell["id"]: bell for bell in h.store.saved["bells"]}
+        assert set(saved) == {due["id"], future["id"], weekly["id"]}
+        assert saved[due["id"]]["status"] == "completed"
 
     run_case(tmp_path, scenario)
 
@@ -437,7 +584,9 @@ def test_failed_finished_event_cleanup_keeps_every_record(tmp_path):
         h.store.fail = True
 
         with pytest.raises(OSError):
-            await h.manager.async_delete_finished_events(before["revision"])
+            await h.manager.async_delete_finished_events(
+                before["revision"], [before["bells"][0]["id"]]
+            )
 
         assert h.manager.snapshot() == before
 
@@ -858,9 +1007,45 @@ def test_scheduling_waits_for_home_assistant_started(tmp_path):
             await h.bell()
             await h.manager.async_set_global_enabled(True)
             assert h.manager._timers == {}
+            saves = h.store.save_count
+            h.store.fail = True
             await h.manager.async_start()
             assert len(h.manager._timers) == 1
+            assert h.store.save_count == saves
             await h.manager.async_shutdown()
+
+    asyncio.run(run())
+
+
+def test_unchanged_store_can_start_without_writing_and_expiry_failure_keeps_timers(tmp_path):
+    async def run():
+        h = Harness(tmp_path)
+        with patch(
+            "custom_components.ha_family_bell.manager.async_track_point_in_utc_time", h.timer
+        ):
+            await h.manager.async_initialize(start=False)
+            weekly = await h.bell()
+            expired = await h.bell(
+                type="one_time", datetime=(dt_util.utcnow() - timedelta(days=1)).isoformat()
+            )
+            await h.manager.async_set_global_enabled(True)
+            await h.manager.async_shutdown()
+            saves = h.store.save_count
+            h.store.fail = True
+            manager = FamilyBellManager(h.hass)
+            manager._store = h.store
+            await manager.async_initialize(start=False)
+            assert h.store.save_count == saves
+            await manager.async_start()
+            assert h.store.save_count == saves + 1
+            assert set(manager._timers) == {"bell:" + weekly["id"]}
+            assert manager.next_bell()["bell"]["id"] == weekly["id"]
+            assert manager._data == h.store.saved
+            h.store.fail = False
+            await manager.async_update(weekly["id"], {"time": "08:30"})
+            assert manager._target("bell:" + expired["id"])["status"] == "missed"
+            assert manager._data == h.store.saved
+            await manager.async_shutdown()
 
     asyncio.run(run())
 

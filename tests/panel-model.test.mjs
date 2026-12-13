@@ -28,6 +28,7 @@ test("one-time events put nearest upcoming first and newest previous first", () 
   assert.deepEqual(sections.upcoming.map(item => item.id), ["next", "later"]);
   assert.deepEqual(sections.previous.map(item => item.id), ["missed", "completed"]);
   assert.equal(sections.finishedCount, 2);
+  assert.deepEqual(sections.finishedIds, ["missed", "completed"]);
 });
 test("preview includes active one-time conflicts on the same HA local minute", () => {
   const result = previewEntries(data, Date.parse("2026-09-06T20:00:00Z"));

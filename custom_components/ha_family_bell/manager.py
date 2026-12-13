@@ -145,7 +145,7 @@ class FamilyBellManager:
                 bell["status"] = "missed"
         data["pending_runs"] = []
         self._validate_data(data)
-        cancelled = await self._persist(data)
+        cancelled = loaded != data and await self._persist(data)
         self._data = data
         if cancelled:
             raise asyncio.CancelledError
@@ -156,8 +156,15 @@ class FamilyBellManager:
         if self._stopping:
             return
         self._started = True
-        async with self._change(bump=False):
-            pass
+        try:
+            async with self._change(bump=False):
+                pass
+        except OSError:
+            # An expired event is ineligible even before its status is saved.
+            # Schedule from the committed data and retry expiry on the next write.
+            _LOGGER.exception("Unable to save expired bells at startup. Using saved schedules")
+            self._reschedule_all()
+            self._notify()
 
     async def async_timezone_changed(self, _event=None) -> None:
         if self._stopping or _timezone_key(self.timezone) == self.hass.config.time_zone:
@@ -214,8 +221,10 @@ class FamilyBellManager:
             self._expire_events(candidate)
             if bump:
                 candidate["revision"] = self._data.get("revision", 0) + 1
-            cancelled = await self._persist(candidate)
-            self._data = candidate
+            cancelled = False
+            if bump or candidate != self._data:
+                cancelled = await self._persist(candidate)
+                self._data = candidate
             self._cancel_invalid_jobs()
             self._reschedule_all()
             self._notify()
@@ -578,14 +587,22 @@ class FamilyBellManager:
     async def async_delete(self, bell_id, expected_revision=None):
         await self._delete("bells", bell_id, expected_revision)
 
-    async def async_delete_finished_events(self, expected_revision: int) -> dict:
+    async def async_delete_finished_events(
+        self, expected_revision: int, bell_ids: list[str]
+    ) -> dict:
+        """Only remove events confirmed by the user and still finished under the lock."""
+        confirmed = set(bell_ids)
         async with self._change() as data:
             self._check_revision(data, expected_revision)
             deleted_ids = {
                 bell["id"]
                 for bell in data["bells"]
-                if bell["type"] == "one_time" and bell["status"] in {"completed", "missed"}
+                if bell["id"] in confirmed
+                and bell["type"] == "one_time"
+                and bell["status"] in {"completed", "missed"}
             }
+            if not deleted_ids:
+                raise BellValidationError("No confirmed events are finished. Refresh the panel.")
             data["bells"] = [bell for bell in data["bells"] if bell["id"] not in deleted_ids]
             data["pending_runs"] = [
                 bell_id for bell_id in data["pending_runs"] if bell_id not in deleted_ids
@@ -950,6 +967,14 @@ class FamilyBellManager:
                     raise BellValidationError("No selected speaker is available")
                 if test:
                     result["message"] = self._render_message(deepcopy(self._data), target)
+                elif (
+                    target["type"] != "one_time" and target["message_source"]["kind"] == "template"
+                ):
+                    # Wait for any in-progress edit, but direct recurring messages
+                    # have neither a claim nor a shuffle bag to write before audio.
+                    async with self._mutation_lock:
+                        self._assert_allowed(key, target, test)
+                        result["message"] = self._render_message(self._data, target)
                 else:
                     async with self._change(bump=False) as data:
                         self._assert_allowed(key, target, test)
@@ -960,12 +985,18 @@ class FamilyBellManager:
                 self._set_activity(job_id, target, "sending", test)
                 chime = choice(settings["intro_urls"]) if settings["intro_urls"] else None
 
+                async def request_audio(domain, service, payload):
+                    # Bound each service independently of the subsequent player
+                    # feedback wait. A timeout may follow delivery, so never retry.
+                    async with asyncio.timeout(settings["playback_timeout_seconds"]):
+                        await self.hass.services.async_call(domain, service, payload, blocking=True)
+
                 async def send(entity_id):
                     self._assert_allowed(key, target, test)
                     before = self.hass.states.get(entity_id)
                     try:
                         if chime:
-                            await self.hass.services.async_call(
+                            await request_audio(
                                 "media_player",
                                 "play_media",
                                 {
@@ -973,7 +1004,6 @@ class FamilyBellManager:
                                     "media_content_id": chime,
                                     "media_content_type": "music",
                                 },
-                                blocking=True,
                             )
                             await asyncio.sleep(settings["intro_delay"])
                         self._assert_allowed(key, target, test)
@@ -994,15 +1024,23 @@ class FamilyBellManager:
                             )
                         else:
                             payload["entity_id"] = entity_id
-                        await self.hass.services.async_call(
-                            *settings["tts_service"].split(".", 1), payload, blocking=True
-                        )
-                        result["speaker_results"][entity_id] = "sent"
-                        result["speakers"].append(entity_id)
-                        await self._wait_playback(entity_id, before, result["message"], settings)
+                        await request_audio(*settings["tts_service"].split(".", 1), payload)
+                    except TimeoutError:
+                        result["speaker_results"][entity_id] = "failed"
+                        _LOGGER.warning("Family Bell playback request timed out for %s", entity_id)
+                        return
                     except Exception:
                         result["speaker_results"][entity_id] = "failed"
                         _LOGGER.exception("Family Bell playback request failed for %s", entity_id)
+                        return
+
+                    result["speaker_results"][entity_id] = "sent"
+                    result["speakers"].append(entity_id)
+                    try:
+                        await self._wait_playback(entity_id, before, result["message"], settings)
+                    except Exception:
+                        # Feedback failure cannot undo an accepted speech request.
+                        _LOGGER.exception("Family Bell player feedback failed for %s", entity_id)
 
                 async with asyncio.TaskGroup() as group:
                     for entity_id in available:

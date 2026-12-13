@@ -1,4 +1,4 @@
-import { DAYS, wallTime, tomorrow, eventDatetime, friendlyTemplate, previewEntries, oneTimeSections, translate } from "./panel-model.js?v=0.4.5";
+import { DAYS, wallTime, tomorrow, eventDatetime, friendlyTemplate, previewEntries, oneTimeSections, translate } from "./panel-model.js?v=0.4.6";
 
 const escape = (value = "") => String(value ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const clone = value => JSON.parse(JSON.stringify(value));
@@ -17,7 +17,7 @@ export class HaFamilyBellPanel extends HTMLElement {
     this.error = "";
     this.notice = "";
     this._noticeVersion = 0;
-    this.shadowRoot.innerHTML = '<link rel="stylesheet" href="' + new URL("./panel.css?v=0.4.5", import.meta.url).href + '"><main id="app"><header id="panel-header"></header><div class="summary" id="panel-summary"></div><nav aria-label="Family Bell" id="panel-tabs"></nav><div class="feedback" id="panel-feedback" role="status"></div><div class="error" id="panel-error" role="alert"></div><section id="view"></section></main><dialog id="editor"></dialog>';
+    this.shadowRoot.innerHTML = '<link rel="stylesheet" href="' + new URL("./panel.css?v=0.4.6", import.meta.url).href + '"><main id="app"><header id="panel-header"></header><div class="summary" id="panel-summary"></div><nav aria-label="Family Bell" id="panel-tabs"></nav><div class="feedback" id="panel-feedback" role="status"></div><div class="error" id="panel-error" role="alert"></div><section id="view"></section></main><dialog id="editor"></dialog>';
     this.shadowRoot.addEventListener("click", event => this.handleClick(event));
     this.shadowRoot.addEventListener("change", event => this.handleChange(event));
     this.shadowRoot.addEventListener("input", event => this.handleInput(event));
@@ -141,6 +141,8 @@ export class HaFamilyBellPanel extends HTMLElement {
     const next = this.data.next_bell;
     const headerHTML = '<h1>HA Family Bell</h1>' + this.checkbox("master", this.data.global_enabled ? "active" : "paused", this.data.global_enabled);
     if (header.dataset.content !== headerHTML) { header.innerHTML = headerHTML; header.dataset.content = headerHTML; }
+    // Clicking a checkbox changes its live property even when the cached markup is unchanged.
+    header.querySelector('input[name="master"]').checked = this.data.global_enabled;
     summary.innerHTML = '<span>' + escape(this.t("timezone")) + ": " + escape(this.data.timezone) + '</span><span><strong>' + escape(this.t("next")) + ":</strong> " + (next ? escape(this.dateLabel(next.occurrence)) + " · " + escape(friendlyTemplate(next.bell.message_source?.template)) : escape(this.t("noNext"))) + "</span>";
     const tabsHTML = tabs.map(tab => '<button type="button" data-tab="' + tab + '" aria-current="' + (tab === this.activeTab ? "page" : "false") + '">' + escape(this.t(tab)) + "</button>").join("");
     if (tabsNode.dataset.content !== tabsHTML) { tabsNode.innerHTML = tabsHTML; tabsNode.dataset.content = tabsHTML; }
@@ -313,8 +315,14 @@ export class HaFamilyBellPanel extends HTMLElement {
       else if (owner === "routine" && step) await this.mutate("routine/patch_steps", { routine_id: id, step_id: step, enabled: target.checked });
       else if (owner === "routine_meta") await this.mutate("routine/update", { routine_id: id, changes: { enabled: target.checked } });
       else if (target.name === "bell-enabled") await this.mutate("update", { bell_id: id, changes: { enabled: target.checked } });
-    } catch (error) { this.error = error.message || String(error); this.render(); }
-    finally { target.disabled = false; }
+    } catch (error) {
+      if (target.name === "master") {
+        target.checked = this.data.global_enabled;
+        await this.load();
+      }
+      this.error = error.message || String(error);
+      this.render();
+    } finally { target.disabled = false; }
   }
   async handleClick(event) {
     const target = event.target.closest("button");
@@ -358,9 +366,10 @@ export class HaFamilyBellPanel extends HTMLElement {
       } else if (action === "all-on" || action === "all-off") {
         await this.mutate("routine/patch_steps", { routine_id: id, enabled: action === "all-on" });
       } else if (action === "delete-finished") {
-        const count = oneTimeSections(this.data.bells).finishedCount;
-        if (count && window.confirm(this.t("deleteFinishedQuestion", { count }))) {
-          const result = await this.mutate("delete_finished", { expected_revision: this.data.revision });
+        const { finishedIds } = oneTimeSections(this.data.bells);
+        const revision = this.data.revision;
+        if (finishedIds.length && window.confirm(this.t("deleteFinishedQuestion", { count: finishedIds.length }))) {
+          const result = await this.mutate("delete_finished", { expected_revision: revision, bell_ids: finishedIds });
           this.announce(this.t("deletedFinished", result)); this.render();
         }
       } else if (action === "delete") {
