@@ -115,6 +115,7 @@ async def ws_delete(hass, connection, msg) -> None:
     {
         vol.Required("type"): "ha_family_bell/delete_finished",
         vol.Required("expected_revision"): int,
+        vol.Required("bell_ids"): vol.All([str], vol.Length(min=1)),
     }
 )
 @websocket_api.require_admin
@@ -123,7 +124,9 @@ async def ws_delete_finished(hass, connection, msg) -> None:
     await _run(
         connection,
         msg,
-        lambda: _manager(hass).async_delete_finished_events(msg["expected_revision"]),
+        lambda: _manager(hass).async_delete_finished_events(
+            msg["expected_revision"], msg["bell_ids"]
+        ),
     )
 
 

@@ -49,7 +49,8 @@ const hass = {
     if (command === "delete_finished") {
       if (message.expected_revision !== window.example.revision) throw Error("This item changed elsewhere.");
       const before = window.example.bells.length;
-      window.example.bells = window.example.bells.filter(bell => bell.type !== "one_time" || !["completed", "missed"].includes(bell.status));
+      const confirmed = new Set(message.bell_ids);
+      window.example.bells = window.example.bells.filter(bell => !confirmed.has(bell.id) || bell.type !== "one_time" || !["completed", "missed"].includes(bell.status));
       const deleted = before - window.example.bells.length;
       window.example.revision++;
       window.emit();

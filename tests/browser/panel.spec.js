@@ -205,11 +205,48 @@ test("one-time events separate upcoming from previous and delete finished atomic
   page.once("dialog", prompt => prompt.accept());
   await page.getByRole("button", { name: "Delete finished events", exact: true }).click();
   await expect(previous).toHaveCount(0);
-  expect(await page.evaluate(() => window.requests.find(r => r.type === "ha_family_bell/delete_finished"))).toEqual({
+  const deletion = await page.evaluate(() => window.requests.find(r => r.type === "ha_family_bell/delete_finished"));
+  expect({ ...deletion, bell_ids: deletion.bell_ids.sort() }).toEqual({
     type: "ha_family_bell/delete_finished",
     expected_revision: 1,
+    bell_ids: ["event", "missed"],
   });
   expect(await page.evaluate(() => window.example.bells.filter(b => b.type === "one_time").map(b => b.id).sort())).toEqual(["later", "next"]);
+});
+
+test("cleanup keeps a bell that finishes while confirmation is open", async ({ page }) => {
+  await page.evaluate(() => {
+    window.example.bells.push({ ...window.example.bells[1], id: "just-finished", status: "pending" });
+    window.emit();
+  });
+  await tab(page, "one_time");
+  await page.evaluate(() => {
+    window.confirm = message => {
+      window.question = message;
+      window.example.bells.find(bell => bell.id === "just-finished").status = "completed";
+      return true;
+    };
+  });
+  await page.locator('[data-action="delete-finished"]').click();
+  await expect(page.locator("#panel-feedback")).toContainText("Deleted 1");
+  expect(await page.evaluate(() => window.question)).toContain("Delete 1");
+  expect(await page.evaluate(() => window.example.bells.map(bell => bell.id))).toEqual(["weekly", "just-finished"]);
+});
+
+test("master checkbox rolls back after a rejected pause, including subsequent refreshes", async ({ page }) => {
+  const master = page.locator('input[name="master"]');
+  await expect(master).toBeChecked();
+  await page.evaluate(() => { window.failNext = true; });
+  await master.click();
+  await expect(page.locator("#panel-error")).toContainText("Unable to save");
+  await expect(master).toBeChecked();
+  await expect(master).toBeEnabled();
+  expect(await page.evaluate(() => window.requests.at(-1).type)).toBe("ha_family_bell/list");
+  await page.evaluate(() => window.panel.load());
+  await expect(master).toBeChecked();
+  await master.click();
+  await expect(page.locator("#panel-header")).toContainText("Schedule paused");
+  await expect(master).not.toBeChecked();
 });
 
 test("create label and enabled checkbox produce an enabled bell", async ({ page }) => {

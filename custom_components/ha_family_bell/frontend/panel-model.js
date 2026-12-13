@@ -32,11 +32,9 @@ export function oneTimeSections(bells, now = Date.now()) {
   const previous = events.filter(bell => bell.status !== "pending"
     || new Date(bell.datetime).getTime() < now)
     .sort((a, b) => new Date(b.datetime) - new Date(a.datetime));
-  return {
-    upcoming,
-    previous,
-    finishedCount: previous.filter(bell => ["completed", "missed"].includes(bell.status)).length,
-  };
+  const finishedIds = previous.filter(bell => ["completed", "missed"].includes(bell.status))
+    .map(bell => bell.id);
+  return { upcoming, previous, finishedIds, finishedCount: finishedIds.length };
 }
 
 export function friendlyTemplate(value) {

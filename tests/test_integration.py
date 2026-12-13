@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
+import voluptuous as vol
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import Unauthorized
 
@@ -63,11 +64,22 @@ def test_websocket_delete_finished_uses_snapshot_revision(tmp_path):
                 "id": 8,
                 "type": "ha_family_bell/delete_finished",
                 "expected_revision": 4,
+                "bell_ids": ["old", "missed"],
             }
         )
+        for invalid in ({"bell_ids": []}, {}):
+            with pytest.raises(vol.Invalid):
+                websocket.ws_delete_finished._ws_schema(
+                    {
+                        "id": 8,
+                        "type": "ha_family_bell/delete_finished",
+                        "expected_revision": 4,
+                        **invalid,
+                    }
+                )
         websocket.ws_delete_finished(hass, connection, payload)
         await hass.async_block_till_done(wait_background_tasks=True)
-        manager.async_delete_finished_events.assert_awaited_once_with(4)
+        manager.async_delete_finished_events.assert_awaited_once_with(4, ["old", "missed"])
         connection.send_result.assert_called_once_with(8, {"deleted": 2})
         connection.send_error.assert_not_called()
 
@@ -138,3 +150,38 @@ def test_entities_keep_unique_ids_without_polling():
     assert sensor.unique_id == "ha_family_bell_next"
     assert switch.unique_id == "ha_family_bell_schedule"
     assert not sensor.should_poll and not switch.should_poll
+
+
+def test_next_sensor_uses_one_occurrence_per_update_and_clears_when_paused(tmp_path):
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        manager = Mock()
+        manager.next_bell.side_effect = [
+            {
+                "occurrence": f"2030-01-01T08:{minute}:00+00:00",
+                "bell": {
+                    "id": name,
+                    "type": "weekly",
+                    "message_source": {"template": name},
+                    "speakers": ["media_player.example"],
+                },
+            }
+            for name, minute in (("first", "00"), ("second", "30"))
+        ] + [None]
+        sensor = FamilyBellNextSensor(manager)
+        sensor.hass = hass
+        with patch.object(sensor, "async_write_ha_state") as write:
+            await sensor.async_added_to_hass()
+            assert sensor.native_value.minute == 0
+            assert sensor.extra_state_attributes["bell_id"] == "first"
+            assert manager.next_bell.call_count == 1
+            await sensor._handle_update(None)
+            assert sensor.extra_state_attributes["bell_id"] == "second"
+            assert sensor.native_value.minute == 30
+            assert manager.next_bell.call_count == 2
+            await sensor._handle_update(None)
+            assert sensor.native_value is None and sensor.extra_state_attributes == {}
+            assert manager.next_bell.call_count == 3
+            assert write.call_count == 2
+
+    asyncio.run(run())

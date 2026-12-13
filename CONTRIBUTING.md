@@ -72,7 +72,7 @@ images. The fixture contains fictional data and never requests real audio.
 
 ## Compatibility and releases
 
-CI checks Python behavior on Home Assistant 2026.7.0 and 2026.9.0, frontend behavior
+CI checks Python behavior on Home Assistant 2026.7.0, 2026.9.0 and 2026.11.3, frontend behavior
 in Chromium, Ruff, Hassfest and HACS validation. Runtime integration testing does
 not establish physical speaker compatibility.
 

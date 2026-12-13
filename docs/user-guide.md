@@ -75,12 +75,17 @@
 
 최근 실행에는 대기 중/전송 중, 전송됨/일부 전송됨/실패/취소됨 상태와 스피커별 결과가
 표시됩니다. 스피커로 이미 전송한 오디오는 전체 일정을 중지해도 멈추지 않을 수 있습니다.
-기본 최대 재생 대기 시간은 180초입니다. 스피커가 재생 상태를 전달하지 않는 경우
-문구 길이로 시간을 추정하므로 긴 음성이나 다른 미디어와의 완벽한 동기화를 보장하지 않습니다.
+**재생 대기 상한**은 기본 180초이며 시작음 요청, 음성 요청, 재생 상태 대기에 각각
+적용됩니다. 시작음이나 음성 요청이 시간 안에 끝나지 않으면 해당 스피커의 전송 결과를
+실패로 기록합니다. 이미 전달된 음성이 두 번 재생되지 않도록 자동으로 다시 보내지 않습니다.
+스피커가 재생 상태를 전달하지 않으면 문구 길이로 대기 시간을 추정합니다.
 
 일회성 알림을 실행 중에 수정해도 이미 시도한 예약을 자동으로 다시 실행하지 않습니다.
 새 미래 시각으로 명시적으로 변경한 예약은 유지됩니다. 취소된 실행과 스피커 전송 결과는
 최근 실행에서 확인하세요. 전송 요청의 완료는 실제 소리가 들렸다는 확인이 아닙니다.
+
+**끝난 알림 삭제**는 확인창을 열 때 이미 완료됐거나 실행되지 않은 일회성 알림만
+삭제합니다. 확인하는 동안 새로 끝난 알림은 목록에 남습니다.
 
 HA 시간대를 바꾸면 반복 알림은 현지 시각을 유지하고 일회성 알림은 원래의 예약 순간을
 유지합니다. 대기 중인 일회성 알림의 표시 시각이 달라지면 알림을 표시합니다. 알림의
@@ -190,14 +195,20 @@ Manual tests and one-time events request uncached speech.
 
 Recent activity shows queued/sending jobs and sent, partially sent, failed or
 cancelled outcomes per speaker. Accepted audio may continue after pausing.
-The default maximum playback wait is 180 seconds. Without usable player feedback,
-wait time is estimated from text length; long announcements or unrelated media
-cannot be synchronized perfectly.
+The **Playback wait limit** defaults to 180 seconds and applies separately to
+the chime request, speech request and wait for player feedback. If a request
+times out, Family Bell marks that speaker as failed. It does not retry because
+the speaker may have received the audio. Without player feedback, Family Bell
+estimates the wait from the message length.
 
 Editing a one-time event during execution does not automatically retry the attempted
 occurrence. Explicitly changing it to a new future time preserves that new occurrence.
 Check Recent activity for cancellation and per-speaker results. A completed service
 request does not prove that audio was heard.
+
+**Delete finished events** applies only to one-time events already completed
+or missed when the confirmation opened. Events that finish while you decide
+stay in the list.
 
 Changing HA's time zone preserves recurring wall times and the original instant of
 one-time events. A notification appears if pending one-time events acquire different
