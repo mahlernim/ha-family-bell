@@ -103,11 +103,17 @@ def test_websocket_failed_save_has_actionable_response(error, code):
     asyncio.run(run())
 
 
-def test_unloaded_websocket_does_not_crash():
+def test_unloaded_websocket_does_not_crash(tmp_path):
     connection = SimpleNamespace(
         user=SimpleNamespace(is_admin=True), send_result=Mock(), send_error=Mock()
     )
-    websocket.ws_list(SimpleNamespace(data={}), connection, {"id": 3})
+
+    async def run():
+        hass = HomeAssistant(str(tmp_path))
+        websocket.ws_list(hass, connection, {"id": 3})
+        await hass.async_block_till_done(wait_background_tasks=True)
+
+    asyncio.run(run())
     assert connection.send_error.call_args.args[:2] == (3, "invalid_bell")
 
 

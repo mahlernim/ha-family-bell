@@ -3,15 +3,21 @@
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable
+from itertools import batched
 from typing import Any
 
 import voluptuous as vol
 from homeassistant.components import websocket_api
+from homeassistant.components.websocket_api.messages import message_to_json_bytes
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.json import json_bytes, json_fragment
 
 from .const import DATA_MANAGER, DOMAIN, EVENT_UPDATED
 from .manager import FamilyBellManager
 from .schedule import BellValidationError
+from .snapshot import ScheduleView
+
+_ROWS_PER_BATCH = 512
 
 
 def _manager(hass: HomeAssistant) -> FamilyBellManager:
@@ -43,14 +49,33 @@ async def _run(
     connection.send_result(msg["id"], result)
 
 
-@websocket_api.websocket_command({vol.Required("type"): "ha_family_bell/list"})
-@websocket_api.require_admin
-@callback
-def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+def _encode_read(msg_id, view, read, *args):
+    """Compute and encode from plain, stable records without accessing HA state."""
+    result = read(view, *args)
+    rows = result.get("routine_occurrences")
+    if rows and len(rows) > _ROWS_PER_BATCH:
+        # The JSON encoder holds the GIL even in a worker. Join only complete,
+        # HA-encoded array contents so a large weekly view cannot monopolize it.
+        chunks = (json_bytes(batch)[1:-1] for batch in batched(rows, _ROWS_PER_BATCH, strict=False))
+        result["routine_occurrences"] = json_fragment(b"".join((b"[", b",".join(chunks), b"]")))
+    return message_to_json_bytes(websocket_api.result_message(msg_id, result))
+
+
+async def _read(hass, connection, msg, read, *args):
     try:
-        connection.send_result(msg["id"], _manager(hass).snapshot())
+        view = _manager(hass).read_view()
+        response = await hass.async_add_executor_job(_encode_read, msg["id"], view, read, *args)
     except BellValidationError as err:
         _error(connection, msg, err)
+        return
+    connection.send_message(response)
+
+
+@websocket_api.websocket_command({vol.Required("type"): "ha_family_bell/list"})
+@websocket_api.require_admin
+@websocket_api.async_response
+async def ws_list(hass: HomeAssistant, connection, msg: dict[str, Any]) -> None:
+    await _read(hass, connection, msg, ScheduleView.snapshot)
 
 
 @websocket_api.websocket_command({vol.Required("type"): "ha_family_bell/subscribe"})
@@ -312,14 +337,11 @@ async def ws_message_set_delete(hass, connection, msg) -> None:
     }
 )
 @websocket_api.require_admin
-@callback
-def ws_conversion_preview(hass, connection, msg) -> None:
-    try:
-        result = _manager(hass).conversion_preview(msg["bell_ids"], msg["name"])
-    except BellValidationError as err:
-        _error(connection, msg, err)
-        return
-    connection.send_result(msg["id"], result)
+@websocket_api.async_response
+async def ws_conversion_preview(hass, connection, msg) -> None:
+    await _read(
+        hass, connection, msg, ScheduleView.conversion_preview, msg["bell_ids"], msg["name"]
+    )
 
 
 @websocket_api.websocket_command(
@@ -364,12 +386,9 @@ async def ws_patch_steps(hass, connection, msg):
 
 @websocket_api.websocket_command({vol.Required("type"): "ha_family_bell/export"})
 @websocket_api.require_admin
-@callback
-def ws_export(hass, connection, msg):
-    try:
-        connection.send_result(msg["id"], _manager(hass).export_data())
-    except BellValidationError as err:
-        _error(connection, msg, err)
+@websocket_api.async_response
+async def ws_export(hass, connection, msg) -> None:
+    await _read(hass, connection, msg, ScheduleView.export_data)
 
 
 @websocket_api.websocket_command(
@@ -381,15 +400,15 @@ def ws_export(hass, connection, msg):
     }
 )
 @websocket_api.require_admin
-@callback
-def ws_restore_preview(hass, connection, msg):
-    try:
-        connection.send_result(
-            msg["id"],
-            _manager(hass).restore_preview(msg["payload"], msg["mode"], msg["include_settings"]),
-        )
-    except BellValidationError as err:
-        _error(connection, msg, err)
+@websocket_api.async_response
+async def ws_restore_preview(hass, connection, msg) -> None:
+    await _run(
+        connection,
+        msg,
+        lambda: _manager(hass).async_restore_preview(
+            msg["payload"], msg["mode"], msg["include_settings"]
+        ),
+    )
 
 
 @websocket_api.websocket_command(

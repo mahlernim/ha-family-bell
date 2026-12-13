@@ -107,7 +107,10 @@ HA 시간대를 바꾸면 반복 알림은 현지 시각을 유지하고 일회�
 백업에는 전체 사용 스위치, 실행 기록, 무작위 선택 진행 상태가 포함되지 않습니다.
 이전 백업도 일정 복원에 사용할 수 있지만 알림 설정이 없으면 설정 복원 옵션을 끄세요.
 HA와 다른 시간대의 백업은 시간 변환 후 가져와야 하며, 그대로 복원하면 오류를 표시합니다.
-파일은 5 MB 이하여야 합니다. 미리보기 이후 일정이 변경되면 다시 미리보기를 해야 합니다.
+패널에서 선택할 수 있는 파일은 5 MiB 이하입니다. 복원 후 개별 알림, 루틴, 메시지 모음은
+각각 최대 2,000개이며 루틴 하나에는 최대 1,000단계, 메시지 모음 하나에는 최대 1,000개
+문구를 넣을 수 있습니다. 기존 일정에 추가할 때는 현재 항목도 합산합니다.
+큰 백업은 검증에 몇 초가 걸릴 수 있습니다. 일정이 바뀌면 다시 미리보기를 하세요.
 
 ### 문제 해결
 
@@ -230,8 +233,11 @@ master switch. Imported routines and all their bells start disabled.
 Backups do not include the master switch, history or shuffle progress. Older
 backups support schedule restoration; leave settings restoration unchecked if
 settings are absent. A backup from a different time zone must have its times
-converted before import. Files must be below 5 MB. If schedules change after
-preview, preview again before applying.
+converted before import. The panel accepts files up to 5 MiB. The resulting
+schedule can contain up to 2,000 independent bells, 2,000 routines and 2,000
+message sets. Each routine can hold up to 1,000 steps and each set up to 1,000
+messages. Merge counts existing records toward those limits. Large backups may
+take several seconds to validate. If schedules change, preview again before applying.
 
 ### Troubleshooting
 
